@@ -1,0 +1,277 @@
+# 独立部署的官方 Signal-Server 本地试跑栈。
+# 不并入 train_model 等业务项目；业务项目通过 Gateway 适配层或本机回环端口使用它。
+# 状态依赖：FoundationDB、DynamoDB Local、Silo（S3 兼容）、本地单节点 Redis Cluster。
+name: signal-server
+
+x-foundationdb-image: &foundationdb-image foundationdb/foundationdb:7.3.76
+x-silo-image: &silo-image pgsty/silo:RELEASE.2026-12-16T00-00-00Z
+x-dynamodb-image: &dynamodb-image amazon/dynamodb-local:3.3.2
+x-redis-image: &redis-image redis:8.12.2-alpine
+
+services:
+  foundationdb:
+    image: *foundationdb-image
+    restart: unless-stopped
+    # 官方 fdb.bash 在 container 模式下用 hostname -i 取公网地址；Windows Docker
+    # 可能返回未加方括号的 IPv6，导致 fdbserver 解析失败。这里固定使用 compose
+    # 中分配的 IPv4 地址，并直接写入共享 cluster 文件。
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        mkdir -p "$$(dirname "$$FDB_CLUSTER_FILE")"
+        echo "docker:docker@$${FDB_PUBLIC_IP}:$${FDB_PORT}" > "$$FDB_CLUSTER_FILE"
+        exec fdbserver \
+          --listen-address "$${FDB_LISTEN_IP}:$${FDB_PORT}" \
+          --public-address "$${FDB_PUBLIC_IP}:$${FDB_PORT}" \
+          --datadir /var/fdb/data \
+          --logdir /var/fdb/logs \
+          --locality-zoneid="$$(hostname)" \
+          --locality-machineid="$$(hostname)" \
+          --class "$${FDB_PROCESS_CLASS}"
+    environment:
+      FDB_LISTEN_IP: 0.0.0.0
+      FDB_PUBLIC_IP: 172.30.0.10
+      FDB_PORT: "4500"
+      FDB_CLUSTER_FILE: /var/fdb/cluster/fdb.cluster
+    volumes:
+      - fdb-data:/var/fdb/data
+      - fdb-logs:/var/fdb/logs
+      - fdb-cluster:/var/fdb/cluster
+    networks:
+      signal-deps:
+        ipv4_address: 172.30.0.10
+    expose:
+      - "4500"
+    healthcheck:
+      test: ["CMD-SHELL", "fdbcli -C /var/fdb/cluster/fdb.cluster --exec 'status minimal' | grep -q 'The database is available'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+
+  foundationdb-init:
+    image: *foundationdb-image
+    depends_on:
+      foundationdb:
+        condition: service_started
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        for _ in $(seq 1 60); do
+          if fdbcli -C /var/fdb/cluster/fdb.cluster --exec 'status minimal' 2>/dev/null | grep -q 'The database is available'; then
+            exit 0
+          fi
+          if fdbcli -C /var/fdb/cluster/fdb.cluster --exec 'configure new single ssd' 2>/dev/null; then
+            exit 0
+          fi
+          sleep 2
+        done
+        echo 'FoundationDB initialization timed out' >&2
+        exit 1
+    volumes:
+      - fdb-cluster:/var/fdb/cluster:ro
+    networks:
+      - signal-deps
+    security_opt:
+      - no-new-privileges:true
+
+  silo:
+    # 本地 S3 兼容对象存储；数据落本机 Docker named volume，不依赖外部对象存储。
+    image: *silo-image
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /d/Signal-Server/deploy/.env}
+      # Signal-Server 的 CDN / prekey S3 客户端使用 virtual-host 风格访问本地端点。
+      MINIO_DOMAIN: silo
+    volumes:
+      - silo-data:/data
+    networks:
+      signal-deps:
+        aliases:
+          - signal-cdn.silo
+          - signal-prekeys.silo
+          - signal-asn.silo
+    expose:
+      - "9000"
+      - "9001"
+    security_opt:
+      - no-new-privileges:true
+
+  silo-init:
+    image: *silo-image
+    depends_on:
+      silo:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        export MC_CONFIG_DIR=/tmp/mc
+        for _ in $(seq 1 60); do
+          if mc alias set local http://silo:9000 "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY" >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+        mc mb --ignore-existing local/signal-cdn local/signal-prekeys local/signal-asn
+        mc pipe local/signal-asn/asn.tsv < /init/asn.tsv.gz
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /d/Signal-Server/deploy/.env}
+    volumes:
+      - ./init/asn.tsv.gz:/init/asn.tsv.gz:ro
+    networks:
+      - signal-deps
+    security_opt:
+      - no-new-privileges:true
+
+  dynamodb-local:
+    image: *dynamodb-image
+    restart: unless-stopped
+    command:
+      - -jar
+      - DynamoDBLocal.jar
+      - -inMemory
+      - -sharedDb
+    networks:
+      - signal-deps
+    expose:
+      - "8000"
+    security_opt:
+      - no-new-privileges:true
+
+  dynamodb-init:
+    image: *dynamodb-image
+    depends_on:
+      dynamodb-local:
+        condition: service_started
+    entrypoint: ["python3"]
+    command: ["/init/dynamodb_tables.py"]
+    volumes:
+      - ./init/dynamodb_tables.py:/init/dynamodb_tables.py:ro
+    environment:
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /d/Signal-Server/deploy/.env}
+    networks:
+      - signal-deps
+    security_opt:
+      - no-new-privileges:true
+
+  # 上游仅提供 RedisClusterClient（没有单机客户端实现），因此启动一个单节点 Redis 服务，
+  # 打开 cluster-enabled 并分配全部 16384 个槽位；仍是单个 Redis 容器，不部署多节点集群。
+  redis:
+    image: *redis-image
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --cluster-enabled
+      - "yes"
+      - --cluster-bus-port-protected-mode
+      - "no"
+      - --cluster-config-file
+      - /data/nodes.conf
+      - --cluster-node-timeout
+      - "5000"
+      - --appendonly
+      - "no"
+    volumes:
+      - redis-data:/data
+    networks:
+      - signal-deps
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt:
+      - no-new-privileges:true
+
+  redis-init:
+    image: *redis-image
+    depends_on:
+      redis:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        for _ in $(seq 1 30); do
+          if redis-cli -h redis -p 6379 cluster info 2>/dev/null | grep -q 'cluster_state:ok'; then
+            exit 0
+          fi
+          redis-cli -h redis -p 6379 cluster addslotsrange 0 16383 >/dev/null 2>&1 || true
+          sleep 1
+        done
+        redis-cli -h redis -p 6379 cluster info >&2
+        exit 1
+    networks:
+      - signal-deps
+    security_opt:
+      - no-new-privileges:true
+
+  signal-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      foundationdb:
+        condition: service_healthy
+      foundationdb-init:
+        condition: service_completed_successfully
+      silo-init:
+        condition: service_completed_successfully
+      dynamodb-init:
+        condition: service_completed_successfully
+      redis-init:
+        condition: service_completed_successfully
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /d/Signal-Server/deploy/.env}
+      TLS_KEYSTORE_PASSWORD: ${TLS_KEYSTORE_PASSWORD:?set TLS_KEYSTORE_PASSWORD in /d/Signal-Server/deploy/.env}
+      AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb-local:8000
+      AWS_ENDPOINT_URL_S3: http://silo:9000
+    volumes:
+      - fdb-cluster:/var/fdb/cluster:ro
+      - ./config/signal-server.yml:/etc/signal/config.yml:ro
+      - ./secrets-bundle.template.yml:/etc/signal/secrets-bundle.template.yml:ro
+      - ./tls/signal-local.p12:/etc/signal/tls.p12:ro
+    ports:
+      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:15051:50051"
+    networks:
+      signal-deps: {}
+      service-net:
+        ipv4_address: 172.28.0.7
+    expose:
+      - "8080"
+      - "50051"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  fdb-data:
+  fdb-logs:
+  fdb-cluster:
+  silo-data:
+  redis-data:
+
+networks:
+  signal-deps:
+    name: signal-server-internal
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  service-net:
+    name: service_net
+    external: true

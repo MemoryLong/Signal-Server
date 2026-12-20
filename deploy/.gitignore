@@ -1,0 +1,8 @@
+.env
+secrets-bundle.yml
+m2/
+init/__pycache__/
+tls/*.p12
+tls/*.p12.bak
+tls/*.p12.tmp*
+tls/*.der

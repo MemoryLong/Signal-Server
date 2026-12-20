@@ -1,0 +1,11 @@
+deploy/.env
+deploy/.env.example
+deploy/.gitignore
+deploy/secrets-bundle.yml
+deploy/init/__pycache__/
+deploy/tls/
+deploy/*.md
+deploy/compose.yaml
+deploy/config/
+deploy/init/
+**/target/

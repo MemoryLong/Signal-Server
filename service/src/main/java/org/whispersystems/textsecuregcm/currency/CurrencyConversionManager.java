@@ -204,6 +204,10 @@ public class CurrencyConversionManager implements Managed {
   }
 
   private void updateCachedData(final String cacheKey, final Map<String, BigDecimal> data) {
+    if (data.isEmpty()) {
+      return;
+    }
+
     cacheCluster.useCluster(connection -> {
       final Map<String, String> sharedValues = new HashMap<>();
 
