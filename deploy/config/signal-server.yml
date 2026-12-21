@@ -181,7 +181,9 @@ directoryV2:
     userIdTokenSharedSecret: secret://directoryV2.client.userIdTokenSharedSecret
 
 svr2:
-  uri: svr2.example.com
+  # Signal-Server only calls DELETE {svr2.uri}/v1/delete for account deletion.
+  # Clients reach local-svr2 through the public /v1/local-svr2/ nginx route.
+  uri: http://local-svr2:8091
   userAuthenticationTokenSharedSecret: secret://svr2.userAuthenticationTokenSharedSecret
   userIdTokenSharedSecret: secret://svr2.userIdTokenSharedSecret
   svrCaCertificates:
@@ -239,8 +241,9 @@ svrb:
       -----END CERTIFICATE-----
 
 attachments:
-  maxAttachmentUploadSizeInBytes: 1024
-  maxMessageBackupUploadSizeInBytes: 1024
+  # Local integration-testing limits (100 MiB attachment, 1 GiB message backup).
+  maxAttachmentUploadSizeInBytes: 104857600
+  maxMessageBackupUploadSizeInBytes: 1073741824
 
 gcpAttachments: # GCP Storage configuration
   domain: example.com
@@ -249,7 +252,7 @@ gcpAttachments: # GCP Storage configuration
   rsaSigningKey: secret://gcpAttachments.rsaSigningKey
 
 tus:
-  uploadUri: https://example.org/upload
+  uploadUri: https://signal.memorylong.com/tus
   userAuthenticationTokenSharedSecret: secret://tus.userAuthenticationTokenSharedSecret
 
 apn: # Apple Push Notifications configuration
@@ -263,7 +266,7 @@ fcm: # FCM configuration
   credentials: secret://fcm.credentials
 
 cdn:
-  baseUrl: http://silo:9000/signal-cdn
+  baseUrl: https://signal.memorylong.com/signal-cdn
   bucket: signal-cdn
   credentials:
     accessKeyId: secret://cdn.accessKey
@@ -294,7 +297,9 @@ shortCode:
   baseUrl: https://example.com/shortcodes/
 
 storageService:
-  uri: storage.example.com
+  # Signal-Server calls DELETE {storageService.uri}/v1/storage for account deletion.
+  # Clients reach storage-service through the public /v1/storage route (except /auth).
+  uri: http://storage-service:10080
   userAuthenticationTokenSharedSecret: secret://storageService.userAuthenticationTokenSharedSecret
   storageCaCertificates:
     - |
@@ -340,6 +345,10 @@ dynamicConfig:
       scoreFloor: 1.0
     grpcAllowList:
       enableAll: true
+    experiments:
+      # Route /v4/attachments/form/upload to CDN3 (TUS) instead of GCS.
+      cdn3:
+        enrollmentPercentage: 100
 
 remoteConfig:
   globalConfig: # keys and values that are given to clients on GET /v1/config

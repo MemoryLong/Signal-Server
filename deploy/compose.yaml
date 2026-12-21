@@ -97,6 +97,8 @@ services:
           - signal-cdn.silo
           - signal-prekeys.silo
           - signal-asn.silo
+      service-net:
+        ipv4_address: 172.28.0.13
     expose:
       - "9000"
       - "9001"
@@ -120,6 +122,7 @@ services:
           sleep 2
         done
         mc mb --ignore-existing local/signal-cdn local/signal-prekeys local/signal-asn
+        mc anonymous set download local/signal-cdn
         mc pipe local/signal-asn/asn.tsv < /init/asn.tsv.gz
     environment:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
@@ -219,6 +222,147 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # 本地非 enclave 兼容服务（仅容器网络内可达，不发布宿主机端口）。
+  local-svr2:
+    build:
+      context: ./local-svr2
+    restart: unless-stopped
+    environment:
+      SVR2_DB_PATH: /data/svr2.db
+      SVR2_LISTEN_PORT: "8091"
+    volumes:
+      - local-svr2-data:/data
+    networks:
+      service-net:
+        ipv4_address: 172.28.0.9
+    expose:
+      - "8091"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+
+  local-directory:
+    build:
+      context: ./local-directory
+    restart: unless-stopped
+    depends_on:
+      dynamodb-init:
+        condition: service_completed_successfully
+    environment:
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /d/Signal-Server/deploy/.env}
+      DIRECTORY_LISTEN_PORT: "8090"
+    networks:
+      signal-deps: {}
+      service-net:
+        ipv4_address: 172.28.0.10
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+
+  cbtemulator:
+    # 内存态 Bigtable emulator；重启后表与 storage 元数据清空。
+    image: google/cloud-sdk:emulators
+    restart: unless-stopped
+    command:
+      - /bin/sh
+      - -c
+      - exec /google-cloud-sdk/platform/bigtable-emulator/cbtemulator -host 0.0.0.0 -port 8086
+    networks:
+      - signal-deps
+    expose:
+      - "8086"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8086"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+
+  storage-service:
+    build:
+      context: ./storage
+    restart: unless-stopped
+    depends_on:
+      cbtemulator:
+        condition: service_healthy
+      silo-init:
+        condition: service_completed_successfully
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /d/Signal-Server/deploy/.env}
+      BIGTABLE_EMULATOR_HOST: cbtemulator:8086
+      BIGTABLE_PROJECT_ID: local-project
+      BIGTABLE_INSTANCE_ID: local-instance
+      BIGTABLE_CONTACT_MANIFESTS_TABLE: contact-manifests
+      BIGTABLE_CONTACTS_TABLE: contacts
+      BIGTABLE_GROUPS_TABLE: groups
+      BIGTABLE_GROUP_LOGS_TABLE: group-logs
+    networks:
+      signal-deps: {}
+      service-net:
+        ipv4_address: 172.28.0.11
+    expose:
+      - "10080"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10080; printf 'GET /ping HTTP/1.0\\r\\n\\r\\n' >&3; grep -q Pong <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+
+  tusd:
+    build:
+      context: ./tus
+    restart: unless-stopped
+    depends_on:
+      silo-init:
+        condition: service_completed_successfully
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /d/Signal-Server/deploy/.env}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /d/Signal-Server/deploy/.env}
+      SILO_ENDPOINT: http://silo:9000
+      SILO_BUCKET: signal-cdn
+      AWS_REGION: us-east-1
+      # Must match tus.userAuthenticationTokenSharedSecret in secrets-bundle.template.yml.
+      TUS_AUTH_SECRET: abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=
+      TUS_PUBLIC_BASE_URL: https://signal.memorylong.com
+      TUS_LISTEN_PORT: "1080"
+    volumes:
+      - tusd-data:/data
+    networks:
+      signal-deps: {}
+      service-net:
+        ipv4_address: 172.28.0.12
+    expose:
+      - "1080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:1080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+
   signal-server:
     build:
       context: ..
@@ -265,6 +409,8 @@ volumes:
   fdb-cluster:
   silo-data:
   redis-data:
+  local-svr2-data:
+  tusd-data:
 
 networks:
   signal-deps:

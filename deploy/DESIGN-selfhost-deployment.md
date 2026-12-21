@@ -39,13 +39,11 @@ flowchart TB
 
     subgraph ServiceNet["service_net 172.28.0.0/16（external）"]
       SS["signal-server 172.28.0.7<br/>挂载 /etc/signal/tls.p12:ro<br/>127.0.0.1:18080 → 8080<br/>127.0.0.1:15051 → 50051"]
-    end
-
-    subgraph Planned["Phase 6 目标：本地兼容服务（待实施）"]
-      SVR["local-svr2 172.28.0.8 :8091<br/>SVR2 原始 protobuf WebSocket"]
-      DIR["local-directory 172.28.0.9 :8090<br/>联系人发现 HTTP API"]
-      STO["storage-service 172.28.0.10 :10080<br/>Storage 接口"]
-      TUS["tusd 172.28.0.11 :1080<br/>tus 上传"]
+      SVR["local-svr2 172.28.0.9 :8091<br/>SVR2 原始 protobuf WebSocket"]
+      DIR["local-directory 172.28.0.10 :8090<br/>联系人发现 HTTP API"]
+      STO["storage-service 172.28.0.11 :10080<br/>Storage / Groups 接口"]
+      TUS["tusd 172.28.0.12 :1080<br/>tus 可恢复上传"]
+      SILO_NET["Silo 172.28.0.13 :9000<br/>nginx path-style 入口"]
     end
 
     subgraph Deps["signal-server-internal 172.30.0.0/24"]
@@ -53,8 +51,9 @@ flowchart TB
       DDB["DynamoDB Local :8000<br/>-inMemory"]
       RDS["Redis :6379"]
       SILO["Silo S3 :9000/9001<br/>signal-cdn 等桶"]
-      BT["Bigtable emulator<br/>storage 元数据"]
+      BT["cbtemulator :8086<br/>storage 元数据（内存态）"]
       SVRDB[("local-svr2-data<br/>SQLite 卷")]
+      TUSDB[("tusd-data<br/>上传暂存卷")]
     end
   end
 
@@ -71,7 +70,8 @@ flowchart TB
   Ingress --> DIR
   Ingress --> STO
   Ingress --> TUS
-  Ingress -->|/signal-cdn| SILO
+  Ingress -->|/signal-cdn 与 /signal-cdn/attachments| SILO_NET
+  SILO_NET --- SILO
   SS --> FDB
   SS --> DDB
   SS --> RDS
@@ -80,10 +80,11 @@ flowchart TB
   DIR --> DDB
   STO --> BT
   STO --> SILO
+  TUS --> TUSDB
   TUS --> SILO
 ```
 
-> 公共 gRPC 入口仍按 `DESIGN-network.md` 直连 signal-server `50051`；本图只表达 `signal.memorylong.com` 上的伴生服务分流。兼容服务均为 Phase 6 待实施的非 enclave 本地实现。
+> 公共 gRPC 入口仍按 `DESIGN-network.md` 直连 signal-server `50051`；本图只表达 `signal.memorylong.com` 上的伴生服务分流。兼容服务为非 enclave 本地实现，仅用于本地自建联调，禁止用于生产。
 
 ### 2.1 compose 与端口
 
@@ -122,16 +123,22 @@ docker network inspect service_net --format '{{json .IPAM.Config}}'
 
 固定 IP 冲突时停止冲突容器或调整地址；禁止改用 `0.0.0.0:50051`。`portproxy` 到 `127.0.0.1:15051` 的原因见 `DESIGN-network.md` 2.1、4.1。
 
-Phase 6 目标服务（当前 compose 尚未包含）：本地兼容服务只加入 `service-net` / `signal-deps`，**不发布到宿主机端口**，由 `signal.memorylong.com` 入口按路径转发；计划预留固定 IP 便于入口按地址转发：
+本地兼容服务只加入 `service-net` / `signal-deps`，**不发布到宿主机端口**，由 `signal.memorylong.com` 入口按路径转发；固定 IP 避免容器重建后 nginx 上游缓存旧地址：
 
-| 服务（待实施） | 固定 IP | 容器端口 | 入口路径 | 职责 |
+| 服务 | 固定 IP | 容器端口 | 入口路径 | 职责 |
 | --- | --- | --- | --- | --- |
-| `local-svr2` | `172.28.0.8` | `8091` | `/v1/local-svr2/` | 非 enclave SVR2 PIN 备份/恢复 WebSocket |
-| `local-directory` | `172.28.0.9` | `8090` | `/v1/local-directory/` | 联系人发现查询（读 DynamoDB） |
-| `storage-service` | `172.28.0.10` | `10080` | `/v1/storage/`（除 `/auth`） | 官方 storage-service，本地 Bigtable emulator 后端 |
-| `tusd` | `172.28.0.11` | `1080` | `/tus/` | tus 可恢复上传（Signal JWT 鉴权），落 Silo `signal-cdn` |
+| `local-svr2` | `172.28.0.9` | `8091` | `/v1/local-svr2/` | 非 enclave SVR2 PIN 备份/恢复 WebSocket |
+| `local-directory` | `172.28.0.10` | `8090` | `/v1/local-directory/` | 联系人发现查询（读 DynamoDB） |
+| `storage-service` | `172.28.0.11` | `10080` | `/v1/storage*`（除 `/auth`）、`/ping`、`/v2/groups*`、`/v1/groups*` | 官方 storage-service，本地 Bigtable emulator 后端 |
+| `tusd` | `172.28.0.12` | `1080` | `/tus/`、`/signal-cdn/tus/` | TUS 可恢复上传（Signal JWT 鉴权），完成后落 Silo `signal-cdn` |
+| `silo` | `172.28.0.13` | `9000` | `/signal-cdn`、`/signal-cdn/*`，其中 `/signal-cdn/attachments/*` 改写为桶内 `<key>` | S3 兼容对象存储；`signal-cdn` 桶允许匿名下载 |
 
-入口路径约束：`/v1/storage/auth` 属于 signal-server；`/v1/storage/manifest*`、`/v1/storage/read`、`PUT/DELETE /v1/storage`、`GET /ping` 转发到 `storage-service`；`/signal-cdn/*` 指向 Silo。入口未部署前兼容服务仅容器网络内可达。
+入口路径约束（模板见 `deploy/nginx/`；运行中的宿主机 nginx 需显式同步模板并执行 `nginx -t && nginx -s reload`，当前尚未同步）：
+
+- `/v1/storage/auth`、`/v2/svr/auth`、`/v2/directory/auth` 与默认 `/` 路由由 signal-server `8080` 处理。
+- `/v1/storage/manifest*`、`/v1/storage/read`、`PUT/DELETE /v1/storage`、`/ping`、`/v2/groups*`、`/v1/groups*` 转发到 `storage-service`。
+- `/signal-cdn/tus/*` 在 nginx 内改写为 `/tus/*` 后转发 `tusd`（客户端把服务端返回的 TUS `Location` 拼到 `/signal-cdn` 基路径下）。
+- `/signal-cdn/attachments/<key>` 改写为 `/signal-cdn/<key>` 后转发 Silo（TUS 完成对象直接以 `<key>` 为桶内对象名）；其余 `/signal-cdn/*`（CDN0 头像/Sticker）直接转发 Silo，并固定 `Host: silo:9000` 使用 path-style。
 
 ### 2.2 本地配置与个性化
 
@@ -139,8 +146,8 @@ Phase 6 目标服务（当前 compose 尚未包含）：本地兼容服务只加
 - **gRPC 配置**：保留上游端口承载配置 `grpc.bindAddress: 0.0.0.0`、`grpc.port: 50051`、`grpc.websocketPort: 8080`、`grpc.h2c: false`；`8080` 的 `server.applicationConnectors` 使用 h2c；TLS 配置见 2.3。
 - **secrets 渲染**：容器启动时 `docker-entrypoint.sh` 将容器环境变量中的 `${S3_ACCESS_KEY}`、`${S3_SECRET_KEY}`、`${TLS_KEYSTORE_PASSWORD}` 渲染到 `/run/signal/secrets-bundle.yml`（0600）；compose 从本机 `.env` 取值，`.env` 不入库。
 - **本地试跑边界**：`secrets-bundle.template.yml` 使用上游测试密钥包；`registrationService`、`paymentsService.externalClients`、`braintrust.pubSubPublisher`、`callQualitySurvey.pubSubPublisher` 使用上游 test-jar stub，`dynamicConfig` 使用静态配置；`grpcAllowList.enableAll: true` 放行全部 gRPC 方法（认证仍由服务端拦截器约束）。仅限本地联调，上线前按 C10 替换正式 secrets 并收窄 allowlist。
-- **Phase 6 伴生配置（待实施）**：当前配置仍为测试值与占位值；目标值为 `attachments.maxAttachmentUploadSizeInBytes`、`maxMessageBackupUploadSizeInBytes` 调整到实际上限；`cdn.baseUrl` 改为公网可达的 `https://signal.memorylong.com/signal-cdn`（S3 客户端仍用 `endpointOverride: http://silo:9000`）；`tus.uploadUri` 改为 `https://signal.memorylong.com/tus`（无尾斜杠，`TusAttachmentGenerator` 会追加 `/attachments`）；`storageService.uri`、`svr2.uri` 与对应 shared secret/CA 按 3.3 对齐本地服务；`directoryV2.client` 为本地目录服务提供凭证配置。
-- **持久化**：使用 `signal-server_*` named volume，禁止 `docker compose down -v`；Phase 6 另增 `local-svr2-data`（SQLite）、`cbtemulator-data`（storage 元数据）、`tusd-data`（上传临时文件，可选）named volume；`dynamodb-local` 以 `-inMemory` 运行，重启后由 `dynamodb-init` 重建 32 张表；`silo-init` 初始化 `signal-cdn`、`signal-prekeys`、`signal-asn` 桶（ASN 为空 gzip TSV）。
+- **本地兼容服务配置**：`attachments.maxAttachmentUploadSizeInBytes: 104857600`（100 MiB）、`maxMessageBackupUploadSizeInBytes: 1073741824`（1 GiB）；`cdn.baseUrl: https://signal.memorylong.com/signal-cdn`（Signal-Server 自身 S3 客户端仍用 `endpointOverride: http://silo:9000`）；`tus.uploadUri: https://signal.memorylong.com/tus`（无尾斜杠，`TusAttachmentGenerator` 追加 `/attachments`）；`storageService.uri: http://storage-service:10080`、`svr2.uri: http://local-svr2:8091`（供账号删除时调用内网 `DELETE /v1/storage`、`DELETE /v1/delete`）；`dynamicConfig.object.experiments.cdn3.enrollmentPercentage: 100` 使附件上传走 CDN3/TUS；`directoryV2.client` 与各 `userAuthenticationTokenSharedSecret`/CA 使用现有测试凭证配置。
+- **持久化**：使用 `signal-server_*` named volume，禁止 `docker compose down -v`；另增 `local-svr2-data`（SQLite）、`tusd-data`（上传暂存文件，完成后写入 Silo）；`dynamodb-local` 与 `cbtemulator` 为内存态，重启后分别由 `dynamodb-init`、`storage-service` 启动时的 `BigtableInit` 重建表结构；`silo-init` 初始化 `signal-cdn`、`signal-prekeys`、`signal-asn` 桶（ASN 为空 gzip TSV），并对 `signal-cdn` 执行 `mc anonymous set download`。
 
 ### 2.3 TLS 证书与 PKCS12
 
@@ -177,10 +184,10 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 | 编号 | 缺口 / 待验证项 | 依据 | 处置 | 状态 |
 | --- | --- | --- | --- | --- |
 | C10 | 测试 secrets 与 gRPC allowlist 暴露面 | `grpcAllowList.enableAll: true`；secrets 为上游测试密钥 | 本地接受；上线前替换正式 secrets 并最小化 `enabledServices`/`enabledMethods` | 已审查（生产前整改） |
-| C18 | 伴生入口完整流程回归 | 注册、验证码、资料、账号属性、`/v2/config`、`/v2/directory/auth`、`/v1/storage/auth` 正常；原缺口为 SVR2、目录查询、Storage/Sticker 无后端 | 按 3.3 落地本地兼容服务后，执行 PIN、联系人发现、Storage/Sticker 与消息全流程回归 | 待实施（设计已更新） |
-| C24 | 本地非 enclave SVR2 未实现（PIN 创建失败） | 原 `/v1/{mrEnclave}` WebSocket 404，客户端映射 `EnclaveNotFound` | 部署 `local-svr2`，客户端 `Svr2Socket` 以原始 protobuf 直连本地服务，详见 3.3.2 | 待实施 |
-| C25 | 联系人发现不可用 | 原生 libsignal CDSI 强制 SGX/DCAP 证明与预期 `MRENCLAVE` | 部署 `local-directory`，客户端查询改走本地 HTTP API，跳过原生证明，详见 3.3.3 | 待实施 |
-| C26 | Storage / Sticker CDN 未实现 | `/v1/storage/manifest*`、sticker 资源 404 | 部署官方 `storage-service` + Bigtable emulator + Silo + `tusd`，入口按路径转发，详见 3.3.4 | 待实施 |
+| C18 | 伴生入口完整流程回归 | 注册、验证码、资料、账号属性、`/v2/config`、`/v2/directory/auth`、`/v1/storage/auth` 正常；原缺口为 SVR2、目录查询、Storage/Sticker 无后端 | 按 3.3 落地本地兼容服务后，执行 PIN、联系人发现、Storage/Sticker 与消息全流程回归 | 兼容服务已就绪；待客户端适配与全流程回归 |
+| C24 | 本地非 enclave SVR2 未实现（PIN 创建失败） | 原 `/v1/{mrEnclave}` WebSocket 404，客户端映射 `EnclaveNotFound` | 部署 `local-svr2`，客户端 `Svr2Socket` 以原始 protobuf 直连本地服务，详见 3.3.2 | 后端已实现并验证；待客户端回归 |
+| C25 | 联系人发现不可用 | 原生 libsignal CDSI 强制 SGX/DCAP 证明与预期 `MRENCLAVE` | 部署 `local-directory`，客户端查询改走本地 HTTP API，跳过原生证明，详见 3.3.3 | 后端已实现并验证；待客户端回归 |
+| C26 | Storage / Sticker CDN 未实现 | `/v1/storage/manifest*`、sticker 资源 404 | 部署官方 `storage-service` + Bigtable emulator + Silo + `tusd`，入口按路径转发，详见 3.3.4 | 后端已实现并验证；待客户端回归 |
 | G1 | 端到端消息闭环未完成 | 公网 IPv6 TLS/ALPN、真机注册/资料/gRPC WebSocket 200+keepalive 已通过；双账号/双端消息与关闭 Wi-Fi 的移动数据验收未做 | 完成双账号/双端消息闭环及移动数据完整验收；单机 Note to Self 不经过服务端，不作为验收依据 | 部分验证（待消息闭环） |
 
 网络缺口（C21、C22、C23、C27）见 `DESIGN-network.md` 5.1。
@@ -215,9 +222,9 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 
 | 项 | 设计 |
 | --- | --- |
-| 组件 | `local-svr2`（固定 IP `172.28.0.8`，容器端口 `8091`）；SQLite 数据卷 `local-svr2-data` |
+| 组件 | `local-svr2`（`deploy/local-svr2/app.py`，固定 IP `172.28.0.9`，容器端口 `8091`）；SQLite 数据卷 `local-svr2-data` |
 | 客户端入口 | 客户端经 `wss://signal.memorylong.com/v1/local-svr2/{mrEnclave}` 连接，Basic 凭证来自 `GET /v2/svr/auth`；具体客户端改造见客户端设计文档 |
-| 服务端入口 | 公网路径 `/v1/local-svr2/{mrEnclave}` 由 nginx 转发；Signal-Server 账号删除调用 `DELETE {svr2.uri}/v1/delete`，本地将 `svr2.uri` 指向 `http://local-svr2:8091` |
+| 服务端入口 | 公网路径 `/v1/local-svr2/{mrEnclave}` 由 nginx 转发；Signal-Server 账号删除调用 `DELETE {svr2.uri}/v1/delete`，本地将 `svr2.uri` 指向 `http://local-svr2:8091`；该内部删除路由不对公网暴露。Basic 用户名取自 Signal-Server 派生用户名，本地只校验 Basic 头存在并以用户名隔离记录 |
 | 线协议 | WebSocket 二进制帧直接承载 `SVR2.proto` 的 `Request`/`Response`：`backup`、`expose`、`restore`、`delete`。服务端 `onOpen` 不发送握手帧，直接读取客户端 `Request` 帧并返回 `Response` 帧；不进行 Quote 校验、Noise 握手或 `MRENCLAVE` 比对 |
 | 存储与状态 | 按 Basic 认证用户名隔离；保存 `accessKey/data/maxTries/triesRemaining`。`backup` 存 pending；`expose` 将 pending 发布为 active 并替换旧值；`restore` 命中返回 `OK` 与数据，不命中递减 `tries` 并返回 `PIN_MISMATCH`，归零删除并返回 `MISSING`；`delete` 清除；语义与 `SVR2.proto` 一致 |
 | 客户端数据边界 | PIN 数据仍由客户端加密后上传，服务端只保存密文与尝试计数；客户端加密与恢复流程见客户端设计文档 |
@@ -227,10 +234,10 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 
 | 项 | 设计 |
 | --- | --- |
-| 组件 | `local-directory`（固定 IP `172.28.0.9`，容器端口 `8090`），只读访问 `dynamodb-local` 的 `numbers`、`accounts` 表 |
+| 组件 | `local-directory`（`deploy/local-directory/app.py`，固定 IP `172.28.0.10`，容器端口 `8090`），只读访问 `dynamodb-local` 的 `numbers`、`accounts` 表 |
 | 客户端入口 | 客户端经 `POST https://signal.memorylong.com/v1/local-directory/lookup` 查询，Basic 凭证来自 `GET /v2/directory/auth`；具体客户端改造见客户端设计文档 |
-| 请求/响应 | Basic 认证；请求 JSON `{ "e164s": [...], "serviceIds": {...}, "token": "<base64>" }`；响应 `{ "results": { "<e164>": { "aci": "<uuid>", "pni": "<uuid>" } }, "token": "<base64>" }`；未注册号码不返回条目。`serviceIds` 与 `token` 按调用方要求接收，本地不透明处理 |
-| 数据映射 | `numbers` 主键 `P`（E.164，S）得到 `U`（UUID，B），再以 `accounts` 主键 `U` 取得 `PNI`；返回 `aci=U`、`pni=PNI`。无记录视为未注册；DynamoDB `-inMemory` 重启清空后目录随账号库同步清空 |
+| 请求/响应 | Basic 认证；请求 JSON `{ "e164s": [...], "serviceIds": {...}, "token": "<base64>" }`（同时接受 `previousE164s`、`newE164s` 并合并去重）；响应 `{ "results": { "<e164>": { "aci": "<uuid>", "pni": "<uuid>" } }, "token": "<base64>" }`；未注册号码不返回条目。`token` 原样回显，缺省时随机生成；`serviceIds` 本地不透明处理 |
+| 数据映射 | `numbers` 主键 `P`（E.164，S）得到 `U`（UUID，B），再以 `accounts` 主键 `U` 取得 `PNI`；返回 `aci=U`、`pni=PNI`。DynamoDB `BatchGetItem` 按 100 个 key 分片并重试 `UnprocessedKeys`；无记录视为未注册；DynamoDB `-inMemory` 重启清空后目录随账号库同步清空 |
 | 证明与安全 | 本地服务不校验证书证明、Quote、`MRENCLAVE` 或 Intel 链；仅校验 Basic 头存在并记录用户名；联系人刷新与 token 流程由客户端设计文档定义 |
 | 验收 | 已注册号码可被另一账号按手机号发现并建立会话；未注册号码无结果；服务端日志无 SGX/DCAP/Intel 请求 |
 
@@ -238,12 +245,13 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 
 | 项 | 设计 |
 | --- | --- |
-| 组件 | 官方 `signalapp/storage-service`（固定 IP `172.28.0.10`，端口 `10080`）；本地 Bigtable emulator（`cbtemulator`，卷 `cbtemulator-data`）；现有 Silo `signal-cdn` 桶；`tusd`（固定 IP `172.28.0.11`，端口 `1080`，卷 `tusd-data`，配 Signal JWT 校验 hook，或改用官方 `signalapp/tus-server`） |
-| 客户端入口 | 保持官方 Storage API：`GET /v1/storage/manifest`、`GET /v1/storage/manifest/version/{version}`、`PUT /v1/storage/read`、`PUT /v1/storage?sendRemoteManifestOnConflict=false`、`DELETE /v1/storage`、`GET /ping`；凭证仍来自 signal-server `/v1/storage/auth` |
-| 入口路由 | nginx 精确匹配 `/v1/storage/auth` → signal-server `8080`；其余 `/v1/storage`、`/ping` → `storage-service:10080`；`/signal-cdn/*` → Silo；`/tus/*` → `tusd:1080`。sticker/附件表单与消息附件仍由 signal-server 处理，上传目标指向公网 CDN/`tus.uploadUri` |
-| 配置 | `storageService.uri` 指向 storage-service（内网 `http://storage-service:10080` 或公网入口，按 `SecureStorageClient` 删除调用可用性选择；`storageCaCertificates` 保留非空配置）；`userAuthenticationTokenSharedSecret` 与本地 storage-service 共享；`cdn.baseUrl=https://signal.memorylong.com/signal-cdn`、`bucket=signal-cdn`、`endpointOverride=http://silo:9000`；`tus.uploadUri=https://signal.memorylong.com/tus`；`tus.userAuthenticationTokenSharedSecret` 与 tus 服务 JWT 密钥一致；附件/备份上传上限解除 1024 字节测试值 |
-| Storage 数据 | storage-service 元数据存 Bigtable emulator；对象/头像等存 Silo `signal-cdn`；不接入 Cloud Bigtable、Cloud CDN 或第三方对象存储 |
-| 范围边界 | `storage-manager`、CDN3 备份与云备份恢复不在本次范围；Sticker 资源与附件上传下载纳入验收 |
+| 组件 | 官方 `signalapp/storage-service`（`deploy/storage/Dockerfile` 固定 commit `0073461a59b9db536ff8f9ff8e79e3bd866acef7`，固定 IP `172.28.0.11`，端口 `10080`）；本地 `cbtemulator`（`google/cloud-sdk:emulators`，端口 `8086`，内存态无卷）；现有 Silo `signal-cdn` 桶（固定 IP `172.28.0.13`）；`tusd`（`deploy/tus/app.py`，固定 IP `172.28.0.12`，端口 `1080`，卷 `tusd-data`） |
+| 客户端入口 | 保持官方 Storage API：`GET /v1/storage/manifest`、`GET /v1/storage/manifest/version/{version}`、`PUT /v1/storage/read`、`PUT /v1/storage?sendRemoteManifestOnConflict=false`、`DELETE /v1/storage`、`GET /ping`，以及 Groups API `/v2/groups*`、`/v1/groups*`；凭证仍来自 signal-server `/v1/storage/auth` |
+| 入口路由 | nginx 精确匹配 `/v1/storage/auth` → signal-server `8080`；其余 `/v1/storage*`、`/ping`、`/v2/groups*`、`/v1/groups*` → `storage-service:10080`；`/signal-cdn/tus/*` 改写为 `/tus/*` → `tusd:1080`；`/tus/*` → `tusd:1080`；`/signal-cdn/attachments/<key>` 改写为 `/signal-cdn/<key>` → Silo；其余 `/signal-cdn`、`/signal-cdn/*` → Silo（`Host: silo:9000` path-style）。sticker/附件表单与 TUS 上传凭证由 signal-server 生成 |
+| 配置 | `storageService.uri: http://storage-service:10080`、`svr2.uri: http://local-svr2:8091`（内网调用，`storageCaCertificates`/`svrCaCertificates` 保留现有测试配置）；`userAuthenticationTokenSharedSecret` 与 storage-service `authentication.key` 共享（十六进制 32 字节零值）；`cdn.baseUrl=https://signal.memorylong.com/signal-cdn`、`bucket=signal-cdn`、`endpointOverride=http://silo:9000`；`tus.uploadUri=https://signal.memorylong.com/tus`；`tus.userAuthenticationTokenSharedSecret` 与 tusd `TUS_AUTH_SECRET` 一致；`experiments.cdn3.enrollmentPercentage: 100`；附件上限 100 MiB、消息备份上限 1 GiB |
+| 实现要点 | `storage-service` 启动入口渲染 `config.yml.template` 并运行 `BigtableInit`，在 emulator 创建 `contact-manifests`/`contacts`/`groups`/`group-logs` 四表及 `m`/`c`/`g`/`l` 列族；`tusd` 实现 Signal TUS 子集：HS256 JWT（`aud=attachments`、`sub=key`、`maxLen`、7 天有效期）、`Upload-Metadata filename`、`Upload-Defer-Length`、creation-with-upload、HEAD 断点/完成回退、分片 PATCH、SHA-256 校验（失败 415）、7 天过期清理，完成对象以 `<key>` 通过 SigV4 PUT 写入 Silo `signal-cdn` |
+| Storage 数据 | storage-service 元数据存 `cbtemulator`（重启清空，由 `BigtableInit` 重建，不持久化）；Silo `signal-cdn` 桶持久化对象/头像/Sticker/附件；不接入 Cloud Bigtable、Cloud CDN 或第三方对象存储 |
+| 范围边界 | `storage-manager`、SVRB 与云备份恢复不在本次范围；TUS 消息附件、Sticker 资源与头像上传下载纳入验收 |
 | 验收 | manifest 读写/版本递增、多设备同步、Sticker 与附件上传下载、`GET /ping` 200；signal-server 删除账号时 `DELETE /v1/storage` 成功 |
 
 ## 4. 实施计划
@@ -289,7 +297,7 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 | --- | --- | --- |
 | 6.1 | compose 增加 `local-svr2`、`local-directory`、`storage-service`、`cbtemulator`、`tusd` 及 2.1/2.2 的固定 IP、卷与网络 | 全部服务启动健康，容器端口未发布到宿主机 |
 | 6.2 | 更新 `config/signal-server.yml` 的 `svr2.uri`、`storageService.uri`、共享密钥/CA、`cdn.baseUrl`、`tus.uploadUri`、附件与备份上限、目录凭据 | signal-server 启动无配置校验错误；S3 仍走 `silo:9000` |
-| 6.3 | nginx/入口增加 `/v1/local-svr2/`、`/v1/local-directory/`、`/v1/storage`（除 `/auth`）、`/ping`、`/signal-cdn/`、`/tus/` 路由 | 公网路径分别到达对应服务；`/v2/svr/auth`、`/v2/directory/auth`、`/v1/storage/auth` 仍由 signal-server 返回凭证 |
+| 6.3 | nginx/入口增加 `/v1/local-svr2/`、`/v1/local-directory/`、`/v1/storage`（除 `/auth`）、`/ping`、`/v2/groups`、`/v1/groups`、`/signal-cdn/tus/`、`/signal-cdn/attachments/`、`/signal-cdn/`、`/tus/` 路由 | 公网路径分别到达对应服务；`/v2/svr/auth`、`/v2/directory/auth`、`/v1/storage/auth` 仍由 signal-server 返回凭证 |
 | 6.4 | 客户端按客户端设计文档完成 `Svr2Socket`、CDSI 查询与 Storage/CDN 适配，重建并安装 staging APK | 客户端不再请求 `/v1/{mrEnclave}` 原生 enclave 或调用原生 CDSI 证明 |
 | 6.5 | 按 5.1 全流程验收 | PIN 创建/恢复/错误计数、手机号联系人发现、Storage 同步、Sticker/附件上传下载与双端消息全部通过 |
 
@@ -311,7 +319,8 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 ### 5.2 当前验收状态
 
 - 已通过（2026-12-20）：公网 IPv6 链路、TLSv1.3 + ALPN h2、Extended CONNECT `/v1/websocket/` 200 + keepalive、真机注册/验证码/资料/账号属性、伴生入口 REST；证书与客户端根槽位补丁已落地。
-- 待完成（Phase 6）：本地 `local-svr2`、`local-directory`、`storage-service`/`cbtemulator`、`tusd` 与入口路由；客户端 SVR2/CDSI/Storage 适配；C18 全功能回归。
+- 已通过（2026-12-20，后端/隔离路由验证）：`local-svr2` 的 backup/expose/restore/错误 PIN 计数/delete/重启持久化/内部 `DELETE /v1/delete`；`local-directory` 的 lookup 与 DynamoDB 超过 100 key 分片；`storage-service` 启动创建 `contact-manifests`/`contacts`/`groups`/`group-logs` 四表及列族，`/ping` 200、manifest 读写/版本/409 冲突/`/v1/storage/read`/`DELETE /v1/storage`；`tusd` 的创建上传/延迟长度/分片 PATCH/HEAD/SHA-256 校验/Silo 写入与 `/signal-cdn/attachments/` 下载；`deploy/nginx` 模板在隔离 nginx 容器中编译通过并完成路由映射（`/v1/storage/auth`、`/v2/svr/auth`、`/v2/directory/auth` 仍回 signal-server）。兼容服务固定 IP `.9`–`.13` 且未发布宿主机端口，信号服务以新配置启动。
+- 待完成（Phase 6）：显式同步宿主机 nginx 的 `deploy/nginx` 模板并 reload；客户端 SVR2/CDSI/Storage 适配；C18 全功能回归（PIN、联系人发现、Storage/Sticker、头像/群组与消息全流程）。
 - 待完成（总体验收）：双账号/双端消息闭环与关闭 Wi-Fi 的移动数据完整验收（G1）；DDNS 自动更新（C22）；IPv6 前缀稳定性演练（C27）；IPv4 兜底决策（C23）。
 - 2026-12-20 历史状态：降级模式下曾使用 Disable PIN 跳过 SVR2，并忽略 Storage/Sticker 404；该状态不作为最终验收结果。
 
@@ -341,7 +350,7 @@ netstat -ano | Select-String ":15051 |:50051 "
 | 注册/PIN/SVR2 失败但 gRPC 已通 | 伴生入口异常、`local-svr2` 未启动或入口未转发 `/v1/local-svr2/` | 检查 `/v2/svr/auth`、`local-svr2` 日志与 SQLite 卷；确认客户端已改为原始 protobuf 直连，而非原生 enclave 地址 |
 | `/v1/local-directory/lookup` 失败或返回空 | `local-directory` 未启动、DynamoDB 表为空或入口路径错误 | 检查容器日志、`numbers`/`accounts` 表数据与 nginx 路由；DynamoDB `-inMemory` 重启后需重新注册账号 |
 | `/v1/storage/*`、sticker 返回 404 | 入口未将 `/v1/storage` 转发到 `storage-service`，或 `/signal-cdn` 未指向 Silo | 按 2.1/3.3.4 检查路径分流；确认 `storage-service` 与 `cbtemulator` 健康、Silo `signal-cdn` 桶存在 |
-| Storage 写入冲突或 manifest 版本异常 | Bigtable emulator 数据卷丢失、storage-service 与 signal-server 共享密钥不一致 | 检查 `cbtemulator-data` 卷、`storageService` 共享密钥与 storage-service 日志 |
+| Storage 写入冲突或 manifest 版本异常 | Bigtable emulator 重启清空、storage-service 与 signal-server 共享密钥不一致 | 检查 `cbtemulator` 日志与 `BigtableInit` 表创建记录、`storageService` 共享密钥；重启 `storage-service` 会自动重建表 |
 | 按手机号搜索/添加成员失败 | 客户端仍走原生 libsignal CDSI 证明路径，或本地目录服务未返回条目 | 确认客户端已切到本地目录 HTTP API；原理与本地替代见架构设计 7、本文 3.3.3 |
 | 附件/Sticker 上传超过大小限制 | `attachments` 上限仍为 1024 测试值或 `cdn.baseUrl`/`tus.uploadUri` 仍为占位值 | 按 2.2/3.3.4 更新 signal-server 配置并重启 |
 
@@ -351,5 +360,5 @@ netstat -ano | Select-String ":15051 |:50051 "
 
 1. `docker compose up -d`；确认 `local-svr2`、`local-directory`、`storage-service`、`cbtemulator`、`tusd` 与 signal-server 均运行，且兼容服务未发布宿主机端口。
 2. 确认 `127.0.0.1:15051` 存在、`0.0.0.0:50051` 不存在。
-3. 确认 `grpc.signal.memorylong.com` 证书正常且 `signal.memorylong.com` 现有入口未受影响；抽检 `/v1/storage/auth`、`/v1/local-directory/lookup`、`/v1/local-svr2/`、`/signal-cdn/`、`/tus/` 路由。
+3. 确认 `grpc.signal.memorylong.com` 证书正常且 `signal.memorylong.com` 现有入口未受影响；抽检 `/v1/storage/auth`、`/v1/local-directory/lookup`、`/v1/local-svr2/`、`/ping`、`/signal-cdn/`、`/signal-cdn/tus/`、`/tus/` 路由。
 4. 网络配置变更时执行 `DESIGN-network.md` 7.3；客户端验证按客户端设计文档执行。
