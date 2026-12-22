@@ -395,8 +395,8 @@ services:
       - "127.0.0.1:15051:50051"
     networks:
       signal-deps: {}
-      service-net:
-        ipv4_address: 172.28.0.7
+      # 固定 IP 172.28.0.7 在共享 service_net 上可能被动态容器抢占，改为动态分配。
+      service-net: {}
     expose:
       - "8080"
       - "50051"

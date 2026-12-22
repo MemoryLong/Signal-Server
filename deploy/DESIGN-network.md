@@ -1,7 +1,7 @@
 # Signal-Server 公网入口网络设计
 
-- 文档版本：v1.1
-- 更新日期：2026-12-20
+- 文档版本：v1.2
+- 更新日期：2026-12-22
 - 设计边界：宿主机网络、公网 IPv6、DNS/DDNS、portproxy、防火墙、地址选择与网络排障。
 - 配套文档：服务端协议见 `DESIGN-signal-architecture.md`；容器与证书见 `DESIGN-selfhost-deployment.md`；客户端见 `D:\Signal-Android\tools\local-signal-test\README.md`。
 
@@ -37,6 +37,16 @@
 - 本机 Clash Verge/mihomo Meta TUN 可能占用 IPv6 默认路由并启用 fake-IP DNS；其结果只代表本机代理路径，公网可达性必须以外部 DoH、移动网络或 `WLAN` 接口实际地址/默认路由为准。
 - 光猫 IPv6 SPI 防火墙必须保持关闭。光猫 `http://192.168.1.1` 普通账号页面仅提供 IPv4 防火墙选项，IPv6 入站依赖关闭 SPI 防火墙。
 
+### 2.3 容器内部 DNS（127.0.0.11）
+
+`signal.memorylong.com` 的 nginx 运行在加入用户自定义网络 `service_net` 的容器中，其 upstream 通过 Docker 内置 DNS 按服务名动态解析：
+
+- `127.0.0.11` 是 Docker 在每个用户自定义网络容器的 loopback 命名空间内提供的嵌入式 DNS 地址（端口 53），只在该容器内部可达。
+- 它不是 Docker IPAM 在 `service_net` 上分配的地址，不会与 `172.28.0.x` 容器 IP 冲突，也不暴露到宿主机或局域网。
+- `deploy/nginx/signal.conf` 使用 `resolver 127.0.0.11 valid=10s ipv6=off;` 与 `server <service>:<port> resolve;`，按 Compose 服务名解析 upstream；单个服务不可解析时仅对应路由返回 `502`，不阻止 nginx 启动，其他路由不受影响。
+- upstream `resolve` 参数要求 nginx ≥ 1.27.3；当前 nginx 容器为 1.30.9。
+- 该地址仅适用于 Docker 容器内；若 nginx 直接运行在 Windows 宿主机上，`127.0.0.11` 不可用，需改用宿主机实际 DNS。
+
 ## 3. 网络拓扑与数据流
 
 ### 3.1 网络拓扑图
@@ -44,7 +54,9 @@
 ```mermaid
 flowchart TB
   C["客户端<br/>grpc.signal.memorylong.com"]
+  C2["客户端<br/>signal.memorylong.com"]
   D["DNS-only AAAA（灰云，TTL 300）<br/>返回稳定 /64 地址"]
+  CF["Cloudflare 边缘<br/>signal.memorylong.com 代理"]
 
   subgraph Home["家庭网络"]
     R["光猫路由一体机 ZTE F7615MV30<br/>192.168.1.1 / fe80::1<br/>IPv6 SPI 防火墙关闭"]
@@ -55,6 +67,11 @@ flowchart TB
     FW["Windows 防火墙<br/>Allow Signal 443 IPv6"]
     PP["portproxy（v6tov4）<br/>[::]:443 → 127.0.0.1:15051"]
     DK["Docker Desktop 回环发布<br/>127.0.0.1:15051 → 容器 50051"]
+    subgraph DockerNet["Docker 容器网络（service_net）"]
+      NG["nginx 容器<br/>signal.memorylong.com 入口分流<br/>resolver 127.0.0.11"]
+      CDNS["Docker 内置 DNS 127.0.0.11<br/>容器 loopback，仅容器内部可达<br/>非 service_net IPAM 地址"]
+      SVC["service_net 上游<br/>signal-server:8080 / 兼容服务"]
+    end
   end
 
   SS["signal-server :50051<br/>TLS 1.3 + ALPN h2 终点"]
@@ -66,6 +83,10 @@ flowchart TB
   FW -->|放行 TCP 443| PP
   PP -->|纯 TCP 转发| DK
   DK --> SS
+  C2 -->|HTTPS| CF
+  CF -->|回源| NG
+  NG -.->|按服务名动态解析| CDNS
+  NG -->|HTTP / WebSocket| SVC
 ```
 
 ### 3.2 数据流与 L4 边界

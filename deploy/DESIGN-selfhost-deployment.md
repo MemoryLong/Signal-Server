@@ -35,10 +35,11 @@ flowchart TB
   end
 
   subgraph DD["Docker Desktop（Windows 宿主机）"]
-    Ingress["signal.memorylong.com 入口分流<br/>REST/WS · 本地兼容服务 · CDN · tus"]
+    Ingress["nginx 容器：signal.memorylong.com 入口分流<br/>resolver 127.0.0.11 · REST/WS · 兼容服务 · CDN · tus"]
+    CDNS["Docker 内置 DNS 127.0.0.11<br/>容器 loopback，仅容器内部可达<br/>非 service_net IPAM 地址"]
 
     subgraph ServiceNet["service_net 172.28.0.0/16（external）"]
-      SS["signal-server 172.28.0.7<br/>挂载 /etc/signal/tls.p12:ro<br/>127.0.0.1:18080 → 8080<br/>127.0.0.1:15051 → 50051"]
+      SS["signal-server（service_net 动态 IP）<br/>挂载 /etc/signal/tls.p12:ro<br/>127.0.0.1:18080 → 8080<br/>127.0.0.1:15051 → 50051"]
       SVR["local-svr2 172.28.0.9 :8091<br/>SVR2 原始 protobuf WebSocket"]
       DIR["local-directory 172.28.0.10 :8090<br/>联系人发现 HTTP API"]
       STO["storage-service 172.28.0.11 :10080<br/>Storage / Groups 接口"]
@@ -65,6 +66,13 @@ flowchart TB
   P12 -->|只读挂载| SS
   ROOT -.-> Client
   Client -->|HTTPS 公网| Ingress
+  Ingress -.->|服务名动态解析| CDNS
+  CDNS -.->|动态解析| SS
+  CDNS -.->|动态解析| SVR
+  CDNS -.->|动态解析| DIR
+  CDNS -.->|动态解析| STO
+  CDNS -.->|动态解析| TUS
+  CDNS -.->|动态解析| SILO_NET
   Ingress --> SS
   Ingress --> SVR
   Ingress --> DIR
@@ -88,7 +96,7 @@ flowchart TB
 
 ### 2.1 compose 与端口
 
-`deploy/compose.yaml` 中 `signal-server` 的端口、挂载与固定 IP：
+`deploy/compose.yaml` 中 `signal-server` 的端口、挂载与网络：
 
 ```yaml
 services:
@@ -100,8 +108,8 @@ services:
       - "127.0.0.1:15051:50051"
     networks:
       signal-deps: {}
-      service-net:
-        ipv4_address: 172.28.0.7
+      # 固定 IP 172.28.0.7 在共享 service_net 上可能被动态容器抢占，改为动态分配。
+      service-net: {}
 
 networks:
   signal-deps:
@@ -121,9 +129,9 @@ docker network inspect service_net --format '{{json .IPAM.Config}}'
 # 期望包含 {"Subnet":"172.28.0.0/16", ...}
 ```
 
-固定 IP 冲突时停止冲突容器或调整地址；禁止改用 `0.0.0.0:50051`。`portproxy` 到 `127.0.0.1:15051` 的原因见 `DESIGN-network.md` 2.1、4.1。
+`signal-server` 在共享 `service_net` 上不固定 IP，由 Docker 内置 DNS 按服务名解析；nginx 上游通过 `resolver 127.0.0.11` 与 `resolve` 按服务名动态解析，单个服务缺失或 IP 冲突时仅该路由返回 502，不再阻止 nginx 启动或缓存旧地址。兼容服务固定 IP 冲突时仍应停止冲突容器或调整地址；禁止改用 `0.0.0.0:50051`。`portproxy` 到 `127.0.0.1:15051` 的原因见 `DESIGN-network.md` 2.1、4.1。
 
-本地兼容服务只加入 `service-net` / `signal-deps`，**不发布到宿主机端口**，由 `signal.memorylong.com` 入口按路径转发；固定 IP 避免容器重建后 nginx 上游缓存旧地址：
+本地兼容服务只加入 `service-net` / `signal-deps`，**不发布到宿主机端口**，由 `signal.memorylong.com` 入口按路径转发；compose 中仍保留 `.9`–`.13` 固定 IP，但 nginx 模板已改为按服务名动态解析，不再依赖这些地址：
 
 | 服务 | 固定 IP | 容器端口 | 入口路径 | 职责 |
 | --- | --- | --- | --- | --- |
@@ -265,7 +273,7 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 | 步骤 | 操作 | 期望结果 |
 | --- | --- | --- |
 | 0.1 | `docker compose ps`；检查回环端口 | signal-server 运行，映射 `127.0.0.1:15051->50051`；`50051` 不监听 `0.0.0.0` |
-| 0.2 | `docker run --rm --network service_net busybox nc -zv 172.28.0.7 50051`；本机回环 `openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com -alpn h2 -brief` | 容器连通；TLSv1.3 + ALPN h2，证书 CN `signal.memorylong.com` |
+| 0.2 | `docker run --rm --network service_net busybox nc -zv signal-server 50051`；本机回环 `openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com -alpn h2 -brief` | 容器连通；TLSv1.3 + ALPN h2，证书 CN `signal.memorylong.com` |
 | 0.3 | 网络侧检查：`portproxy`、防火墙 443、外部 IPv6 TCP 可达性 | `:: 443 → 127.0.0.1 15051`；Allow 443 启用；外部 TCP 443 不超时 |
 | 0.4 | 外部 `openssl s_client -connect "[<公网IPv6>]:443" -servername grpc.signal.memorylong.com -alpn h2 -brief` | `ALPN protocol: h2`；自签证书错误只说明到达 TLS 终止点，不代表链路验收通过 |
 | 0.5 | h2 客户端向 `https://grpc.signal.memorylong.com/v1/websocket/` 发送 `CONNECT`，携带 `:protocol: websocket` | 被 signal-server 接收并返回合法响应或可观察连接日志，而非 400、proxy 404 或 `:protocol` 丢失 |
@@ -286,7 +294,7 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 | 端口暴露面 | 只放行 443；`50051` 仅回环发布（`DESIGN-network.md` 4） |
 | 证书 | 有效期至 2046-12-14，不注册续签；轮换时同步客户端根证书 |
 | 地址与恢复 | DDNS 日志与失败告警；光猫重启演练验证 10 分钟内恢复（C22、C27、G4） |
-| 容器网络 | compose 固定 `172.28.0.7`，确认无冲突 |
+| 容器网络 | `signal-server` 使用 `service_net` 动态 IP 并由 Docker DNS 解析；兼容服务固定 `.9`–`.13` 确认无冲突 |
 | 测试配置 | 按 C10 复核 `grpcAllowList`、测试 secrets 与 gRPC 认证边界 |
 | 限流/审计 | 按 C21 评估源 IP 聚合对按 IP 限流、审计与统计的影响 |
 | portproxy 持久性 | 重启后检查 `portproxy` 与 `iphlpsvc`（`DESIGN-network.md` 7.1） |
@@ -295,7 +303,7 @@ openssl s_client -connect 127.0.0.1:15051 -servername grpc.signal.memorylong.com
 
 | 步骤 | 操作 | 期望结果 |
 | --- | --- | --- |
-| 6.1 | compose 增加 `local-svr2`、`local-directory`、`storage-service`、`cbtemulator`、`tusd` 及 2.1/2.2 的固定 IP、卷与网络 | 全部服务启动健康，容器端口未发布到宿主机 |
+| 6.1 | compose 增加 `local-svr2`、`local-directory`、`storage-service`、`cbtemulator`、`tusd` 及 2.1/2.2 的兼容服务固定 IP、卷与网络 | 全部服务启动健康，容器端口未发布到宿主机 |
 | 6.2 | 更新 `config/signal-server.yml` 的 `svr2.uri`、`storageService.uri`、共享密钥/CA、`cdn.baseUrl`、`tus.uploadUri`、附件与备份上限、目录凭据 | signal-server 启动无配置校验错误；S3 仍走 `silo:9000` |
 | 6.3 | nginx/入口增加 `/v1/local-svr2/`、`/v1/local-directory/`、`/v1/storage`（除 `/auth`）、`/ping`、`/v2/groups`、`/v1/groups`、`/signal-cdn/tus/`、`/signal-cdn/attachments/`、`/signal-cdn/`、`/tus/` 路由 | 公网路径分别到达对应服务；`/v2/svr/auth`、`/v2/directory/auth`、`/v1/storage/auth` 仍由 signal-server 返回凭证 |
 | 6.4 | 客户端按客户端设计文档完成 `Svr2Socket`、CDSI 查询与 Storage/CDN 适配，重建并安装 staging APK | 客户端不再请求 `/v1/{mrEnclave}` 原生 enclave 或调用原生 CDSI 证明 |

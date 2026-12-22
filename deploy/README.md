@@ -36,7 +36,9 @@ docker compose logs -f signal-server
 | `cbtemulator` + `storage-service` | `google/cloud-sdk:emulators` + 本目录 `storage/Dockerfile` 构建 | 本地 Bigtable emulator 与官方 Storage 服务（`/v1/storage`、`/v2/groups`、`/v1/groups`、`/ping`），固定 IP `172.28.0.11:10080` |
 | `tusd` | 本目录 `tus/Dockerfile` 构建 | 本地 TUS 附件上传（Signal JWT 鉴权，完成后写入 Silo `signal-cdn`），固定 IP `172.28.0.12:1080` |
 
-`nginx/` 保存 `signal.memorylong.com` 的入口模板；需显式同步到宿主机 nginx 的 `conf.d`
+`nginx/` 保存 `signal.memorylong.com` 的入口模板；upstream 通过 Docker DNS
+`127.0.0.11` 按服务名动态解析，单个服务不可用只影响对应路由（502），不会导致 nginx
+启动失败。需显式同步到宿主机 nginx 的 `conf.d`
 （`signal.conf`、`snippets/signal-http-proxy.inc`、`snippets/signal-http-locations.inc`、
 `snippets/signal-http-compat-proxy.inc`、`snippets/signal-http-silo-proxy.inc`）并执行
 `nginx -t && nginx -s reload`，当前运行中的 nginx 尚未同步。
@@ -45,7 +47,7 @@ TLS 片段 `snippets/signal-memorylong-tls.inc` 仍仅由宿主机维护。路�
 
 Redis 单节点 Cluster 与 ASN 空 gzip 的约束见 `DESIGN-selfhost-deployment.md` 2.2；
 TLS/PKCS12 与客户端根证书契约见同文 2.3；宿主仅发布回环端口 HTTP
-`127.0.0.1:18080` 与 gRPC `127.0.0.1:15051`，容器网络与固定 IP 见同文 2.1；
+`127.0.0.1:18080` 与 gRPC `127.0.0.1:15051`，容器网络与地址分配见同文 2.1；
 Phase 6 本地非 enclave 兼容服务（SVR2/目录/Storage/tus）见同文 3.3。
 
 首次构建会下载上游依赖，其中 `org.signal:libsignal-server:0.109.1` 约 272 MB。
